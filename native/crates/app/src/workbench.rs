@@ -273,6 +273,7 @@ mod text_file_editor_tracker;
 mod text_files;
 mod trusted_publishers;
 pub(crate) mod manage_stores;
+pub(crate) mod add_gitignore;
 pub(crate) mod text_model_resolver;
 mod control_characters;
 mod editor_placeholder;
@@ -867,7 +868,7 @@ impl Render for Workbench {
             .children(hover.map(|hover| gpui::deferred(hover).with_priority(2)))
             .child(self.cross_window_drag(cx))
             .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, window, cx| {
-                workbench.repeat_modifiers_changed(event.modifiers);
+                workbench.keybinding_modifiers_changed(event.modifiers, cx);
                 workbench.keybindings_editor_modifiers_changed(event.modifiers, window, cx);
                 workbench.hover_modifiers_changed(event.modifiers.alt, cx);
                 workbench.terminal_link_modifiers_changed(event.modifiers, cx);
@@ -1293,6 +1294,7 @@ impl Workbench {
         workbench.register_extension_management_commands();
         workbench.register_trusted_publisher_commands();
         workbench.register_manage_stores_commands();
+        workbench.register_add_gitignore_command();
         workbench.register_extension_host_commands();
         workbench.register_user_data_profile_commands();
         workbench.register_profiles_editor_commands();
@@ -1358,6 +1360,7 @@ impl Workbench {
             workbench.store_editor_view_states();
             workbench.save_editor_part_state();
             workbench.save_pending_comments();
+            workbench.store_scm_input_drafts();
             workbench.persist_terminal_state();
             workbench.flush_environment_collections();
             workbench.store_editor_resolver_cache();
@@ -3292,6 +3295,11 @@ mod tests {
         assert_eq!(lines(cx), ["/* let a = 1;", "    let b = 2; */"], "editor.action.blockComment");
         cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-z"));
         assert_eq!(lines(cx), ["let a = 1;", "    let b = 2;"], "undo");
+        let block_lines = if crate::keybindings::OS == crate::keybindings::Os::Macintosh { "shift-alt-cmd-c" } else { "ctrl-shift-alt-c" };
+        cx.simulate_keystrokes(block_lines);
+        assert_eq!(lines(cx), ["/*", "let a = 1;", "    let b = 2;", "*/"], "editor.action.blockCommentLines");
+        cx.simulate_keystrokes(block_lines);
+        assert_eq!(lines(cx), ["let a = 1;", "    let b = 2;"], "editor.action.blockCommentLines removes");
 
         let second = dir.join("b.ts");
         std::fs::write(&second, "export function main() {\n\treturn 42;\n}\n").unwrap();
