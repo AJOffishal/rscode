@@ -1014,8 +1014,10 @@ impl PlatformInput {
 mod test {
 
     use crate::{
-        self as gpui, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, Keystroke, Modifiers, ParentElement, Render, TestAppContext, Window, div,
+        self as gpui, AppContext as _, Context, FocusHandle, InputEvent as _, InteractiveElement,
+        IntoElement, KeyBinding, Keystroke, LongPressEvent, Modifiers, ParentElement,
+        PlatformInput, Render, TestAppContext, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
+        Window, div, point, px,
     };
 
     struct TestView {
@@ -1046,6 +1048,38 @@ mod test {
                     ),
             )
         }
+    }
+
+    #[test]
+    fn scale_positions_scales_every_position_of_a_touch() {
+        let (start, moved, predicted) =
+            (point(px(10.), px(20.)), point(px(30.), px(40.)), point(px(50.), px(60.)));
+        let phase = TouchPhase::Moved;
+        let touch = TouchEvent {
+            id: TouchId(1),
+            phase,
+            position: moved,
+            predicted_position: Some(predicted),
+            force: None,
+            timestamp: None,
+        };
+        let PlatformInput::Touch(touch) = touch.to_platform_input().scale_positions(0.5) else {
+            panic!("a touch stays a touch");
+        };
+        assert_eq!(touch.position, moved * 0.5);
+        assert_eq!(touch.predicted_position, Some(predicted * 0.5));
+
+        let drag = TouchDragEvent { phase, start_position: start, position: moved };
+        let PlatformInput::TouchDrag(drag) = drag.to_platform_input().scale_positions(0.5) else {
+            panic!("a touch drag stays a touch drag");
+        };
+        assert_eq!((drag.start_position, drag.position), (start * 0.5, moved * 0.5));
+
+        let press = LongPressEvent { phase, start_position: start, position: moved };
+        let PlatformInput::LongPress(press) = press.to_platform_input().scale_positions(0.5) else {
+            panic!("a long press stays a long press");
+        };
+        assert_eq!((press.start_position, press.position), (start * 0.5, moved * 0.5));
     }
 
     #[gpui::test]

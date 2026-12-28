@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use exthost::scan::scan_extension;
-use gpui::{AnyWindowHandle, TestAppContext, VisualTestContext};
+use gpui::{point, px, AnyWindowHandle, Bounds, InputEvent as _, MouseButton, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext};
 
 use super::super::editor_groups::MAIN_PART;
 use crate::host_sync::HostSync;
@@ -353,6 +353,47 @@ fn shared_zoom_from_an_editor_window_zooms_every_window(cx: &mut TestAppContext)
     run_in(handle, &workbench, "workbench.action.zoomIn", cx);
     assert_eq!(zoom_levels(&workbench, cx), [1., 1.]);
     assert!(std::fs::read_to_string(dir.join("User/settings.json")).unwrap().contains(r#""window.zoomLevel": 1"#));
+}
+
+/// Each window counts the pointer in its own zoomed pixels, and the screen places the windows in display pixels.
+#[gpui::test]
+fn a_tab_dragged_out_of_a_zoomed_window_lands_under_the_pointer(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = workbench_with("zoom-drag", &["a.txt", "b.txt", "c.txt"], cx);
+    run(&workbench, "workbench.action.zoomIn", cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let editor = editor_window(&workbench, cx);
+    run_in(editor, &workbench, "workbench.action.zoomOut", cx);
+    run_in(editor, &workbench, "workbench.action.zoomOut", cx);
+    assert_eq!(zoom_levels(&workbench, cx), [1., -1.]);
+    let main = cx.update(|window, _| window.window_handle());
+    let place = |handle: AnyWindowHandle, cx: &mut VisualTestContext| handle.update(cx, |_, window, _| (window.bounds(), window.zoom_factor())).unwrap();
+    let ((main_bounds, main_zoom), (editor_bounds, editor_zoom)) = (place(main, cx), place(editor, cx));
+    let near = |a: Point<Pixels>, b: Point<Pixels>| (a - b).magnitude() < 0.01;
+
+    let screen = editor_bounds.origin + point(px(60.), px(48.));
+    for (from, bounds, zoom, to, to_bounds, to_zoom) in [(main, main_bounds, main_zoom, editor, editor_bounds, editor_zoom), (editor, editor_bounds, editor_zoom, main, main_bounds, main_zoom)] {
+        let (handle, position) = from.update(cx, |_, window, cx| super::window_under(window, (screen - bounds.origin) * (1. / zoom), cx)).unwrap().unwrap();
+        assert_eq!(handle, to);
+        assert!(near(position, (screen - to_bounds.origin) * (1. / to_zoom)), "{position:?}");
+    }
+
+    // Released over no window: the tab's new window opens with the tab still under the pointer.
+    let (released, offset) = (point(px(3000.), px(2000.)), point(px(20.), px(10.)));
+    let before = cx.windows();
+    workbench.update(cx, |workbench, cx| {
+        let group = workbench.part_active_group(MAIN_PART).unwrap();
+        let mut dragged = workbench.dragged_tab(group, 0, cx);
+        dragged.offset = offset;
+        workbench.editor_groups.dragged_tab = Some(dragged);
+    });
+    cx.update(|window, cx| {
+        window.dispatch_event(MouseUpEvent { button: MouseButton::Left, position: released, modifiers: Default::default(), click_count: 1 }.to_platform_input(), cx);
+    });
+    cx.run_until_parked();
+    let opened = cx.windows().into_iter().find(|window| !before.contains(window)).unwrap();
+    let Bounds { origin, .. } = place(opened, cx).0;
+    let expected = main_bounds.origin + (released - offset) * main_zoom;
+    assert_eq!(origin, point(expected.x.round(), expected.y.round()));
 }
 
 /// titlebarPart.ts `IsCompactTitleBarContext`: an editor window's title bar is compact while the window is, which hides
