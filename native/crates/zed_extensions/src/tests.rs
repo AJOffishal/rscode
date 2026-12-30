@@ -188,10 +188,17 @@ fn stopping_an_extension_interrupts_its_running_call() {
     assert!(started.elapsed() < crate::engine::TICK * 4, "{:?}", started.elapsed());
 }
 
+/// Compiles the component and starts its instance with a call that only runs guest code, so the time taken afterwards
+/// is the call's alone: a slow machine needs seconds to compile.
+fn load(setup: &Setup) {
+    block_on(setup.extension.dap_request_kind("fixture-debug".into(), json!({ "request": "launch" }))).unwrap();
+}
+
 #[test]
 fn a_call_past_the_guest_time_limit_traps_and_the_next_starts_fresh() {
     let limits = Limits { guest: Duration::from_secs(1), ..Limits::default() };
     let setup = setup_with_limits("api-0.7", json!({ "fixture-ls.settings": { "spin": true } }), limits);
+    load(&setup);
     let started = Instant::now();
     let error = block_on(setup.extension.language_server_command("fixture-ls".into(), "TOML".into(), setup.project.clone())).unwrap_err();
     assert_eq!(error.message, "the extension ran for more than 1 seconds");
@@ -204,11 +211,13 @@ fn a_call_past_the_guest_time_limit_traps_and_the_next_starts_fresh() {
 fn a_command_past_its_limit_is_killed_and_stopping_kills_a_running_one() {
     let limits = Limits { process: Duration::from_millis(300), ..Limits::default() };
     let setup = setup_with_limits("api-0.7", json!({ "fixture-ls.settings": { "sleep": true } }), limits);
+    load(&setup);
     let started = Instant::now();
     let error = block_on(setup.extension.language_server_command("fixture-ls".into(), "TOML".into(), setup.project.clone())).unwrap_err();
     assert_eq!(error.message, "sleep did not finish within 0.3 seconds");
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     let waiting = setup_with_limits("api-0.7", json!({ "fixture-ls.settings": { "sleep": true } }), Limits::default());
+    load(&waiting);
     let call = waiting.extension.language_server_command("fixture-ls".into(), "TOML".into(), waiting.project.clone());
     std::thread::sleep(Duration::from_millis(300));
     let stopped = Instant::now();
