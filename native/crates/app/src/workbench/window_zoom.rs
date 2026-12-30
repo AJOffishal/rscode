@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use config::configuration::Overrides;
-use gpui::{Context, DispatchPhase, IntoElement, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, Styled as _, Window, canvas, px};
+use gpui::{Context, DispatchPhase, IntoElement, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, Styled as _, Window, canvas, point, px};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -42,8 +42,26 @@ pub(super) fn apply_zoom(level: f64, window: &mut Window) {
 
 /// The distance a trackpad scrolls for one zoom level, that of `EditorZoom::wheel`.
 const TRACKPAD_PIXELS_PER_LEVEL: f32 = 200.;
-/// What a mouse notch scrolls, unless the system is set otherwise.
-const LINES_PER_NOTCH: f32 = 3.;
+
+/// The lines GPUI gives a mouse notch: a constant of its Linux platform. macOS gives more of them the faster the wheel
+/// turns, so there is no such number.
+#[cfg(not(target_os = "windows"))]
+fn lines_per_notch() -> Option<f32> {
+    if cfg!(target_os = "macos") { None } else { Some(3.) }
+}
+
+/// The lines GPUI gives a mouse notch: those of the system's mouse settings.
+#[cfg(target_os = "windows")]
+fn lines_per_notch() -> Option<f32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SystemParametersInfoW};
+    let mut lines = 3u32;
+    // The tests turn the wheel by the default, whatever this computer is set to.
+    if !cfg!(test) {
+        // SAFETY: the action writes one UINT into `lines`.
+        unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+    }
+    Some(lines.max(1) as f32)
+}
 
 /// The wheel's way to its next zoom level: a mouse notch is a level, the small deltas of a trackpad or a
 /// high-resolution wheel add up to one.
@@ -73,14 +91,11 @@ impl WheelZoom {
         zooms
     }
 
-    /// The levels to zoom for `delta`, positive (up) to zoom in: -1, 0 or 1. GPUI divides scroll distances by
-    /// `zoom_factor`, and a notch is a level at every zoom: a whole line at once is one, however many lines the system
-    /// gives it, and a high-resolution wheel's parts of a line add up to one.
-    fn step(&mut self, delta: ScrollDelta, zoom_factor: f32) -> i32 {
+    /// The levels to zoom for `delta`, positive (up) to zoom in. GPUI divides scroll distances by `zoom_factor`, and a
+    /// notch is a level at every zoom. Without `lines_per_notch` each event of a wheel is a notch.
+    fn step(&mut self, delta: ScrollDelta, zoom_factor: f32, lines_per_notch: Option<f32>) -> i32 {
         let travel = match delta {
-            // One line can come back from the zoom factor as a little less.
-            ScrollDelta::Lines(lines) if (lines.y * zoom_factor).abs() > 0.999 => lines.y.signum(),
-            ScrollDelta::Lines(lines) => lines.y * zoom_factor / LINES_PER_NOTCH,
+            ScrollDelta::Lines(lines) => lines_per_notch.map_or(lines.y.signum(), |notch| lines.y * zoom_factor / notch),
             ScrollDelta::Pages(pages) => pages.y,
             ScrollDelta::Pixels(pixels) => f32::from(pixels.y) * zoom_factor / TRACKPAD_PIXELS_PER_LEVEL,
         };
@@ -88,11 +103,10 @@ impl WheelZoom {
             self.pending = 0.;
         }
         self.pending += travel;
-        if self.pending.abs() < 0.999 {
-            return 0;
-        }
-        self.pending = 0.;
-        if travel > 0. { 1 } else { -1 }
+        // A notch can come back from the zoom factor as a little less.
+        let levels = (self.pending * 1.001).trunc();
+        self.pending -= levels;
+        levels as i32
     }
 }
 
@@ -113,8 +127,8 @@ impl Workbench {
                     let _ = workbench.update(cx, |workbench, cx| {
                         if workbench.wheel_zoom.takes(event.delta, zoom_modifier, Instant::now()) && !workbench.wheel_belongs_to_content(event.position, window) {
                             cx.stop_propagation();
-                            let step = workbench.wheel_zoom.step(event.delta, window.zoom_factor());
-                            workbench.zoom_window_by_wheel(step, window, cx);
+                            let levels = workbench.wheel_zoom.step(event.delta, window.zoom_factor(), lines_per_notch());
+                            workbench.zoom_window_by_wheel(levels, window, cx);
                         }
                     });
                 });
@@ -152,27 +166,28 @@ impl Workbench {
         (0. ..width).contains(&x) && (0. ..height).contains(&y)
     }
 
-    /// Runs Zoom In for a positive `step` and Zoom Out for a negative one.
-    fn zoom_window_by_wheel(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let command = match step {
-            0 => return,
-            1.. => "workbench.action.zoomIn",
-            _ => "workbench.action.zoomOut",
-        };
-        let outcome = self.execute_command(command, Vec::new(), window, cx);
-        super::keyboard::report_failure(outcome, cx);
+    /// Runs Zoom In for each positive level and Zoom Out for each negative one.
+    fn zoom_window_by_wheel(&mut self, levels: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let command = if levels > 0 { "workbench.action.zoomIn" } else { "workbench.action.zoomOut" };
+        for _ in 0..levels.abs() {
+            let outcome = self.execute_command(command, Vec::new(), window, cx);
+            super::keyboard::report_failure(outcome, cx);
+        }
     }
 
-    /// Ctrl+wheel over a page that left it to the browser (webview/windows.rs `keep_window_zoom`) zooms the page's
-    /// window: `data` has its id and whether to zoom in. `window` is the main one, which gets every page's messages.
+    /// Ctrl+wheel over a page that left it alone (webview/wheel_zoom.js) zooms the page's window: `data` has its id and
+    /// how far the wheel turned, in `lines` or `pages` that no zoom changed. `window` is the main one, which gets every
+    /// page's messages.
     pub(super) fn page_wheel_zoomed(&mut self, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        let step = if data["in"] == true { 1 } else { -1 };
+        let turned = |unit: &str| data[unit].as_f64().map(|y| point(0., y as f32));
+        let Some(delta) = turned("lines").map(ScrollDelta::Lines).or_else(|| turned("pages").map(ScrollDelta::Pages)) else { return };
+        let levels = self.wheel_zoom.step(delta, 1., lines_per_notch());
         let own = window.window_handle();
         let other = self.auxiliary_windows.handles().into_iter().find(|handle| *handle != own && data["window"] == handle.window_id().as_u64());
-        let Some(other) = other else { return self.zoom_window_by_wheel(step, window, cx) };
+        let Some(other) = other else { return self.zoom_window_by_wheel(levels, window, cx) };
         let workbench = cx.entity();
         cx.defer(move |cx| {
-            let _ = other.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| workbench.zoom_window_by_wheel(step, window, cx)));
+            let _ = other.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| workbench.zoom_window_by_wheel(levels, window, cx)));
         });
     }
 
@@ -382,17 +397,17 @@ mod tests {
         let lines = |y: f32| ScrollDelta::Lines(point(0., y));
         let pixels = |y: f32| ScrollDelta::Pixels(point(px(0.), px(y)));
         let mut wheel = WheelZoom::default();
-        assert_eq!([wheel.step(lines(3.), 1.), wheel.step(lines(-3.), 1.)], [1, -1]);
-        // GPUI's lines of a notch in a window zoomed to 4.3 and to 0.4, and of a wheel set to one line a notch.
-        for factor in [4.3, 0.4] {
-            assert_eq!(wheel.step(lines(3. / factor), factor), 1);
-            assert_eq!(wheel.step(lines(1. / factor), factor), 1);
+        // The system's lines a notch, in a window at 100% and zoomed to 4.3 and to 0.4.
+        for (notch, factor) in [1., 3., 7.].into_iter().flat_map(|notch| [1., 4.3, 0.4].map(|factor| (notch, factor))) {
+            let mut turn = |notches: f32| wheel.step(lines(notches * notch / factor), factor, Some(notch));
+            assert_eq!([1., -1., -1., 2., 1.].map(&mut turn), [1, -1, -1, 2, 1], "{notch} lines a notch, at {factor}");
+            assert_eq!([1. / 3.; 6].map(&mut turn), [0, 0, 1, 0, 0, 1], "a high-resolution wheel, {notch} lines a notch, at {factor}");
+            assert_eq!([0.3, 0.3, 0.3, -0.3, -0.3, -0.3, -0.3].map(&mut turn), [0, 0, 0, 0, 0, 0, -1], "turning back starts over");
         }
-        assert_eq!(wheel.step(ScrollDelta::Pages(point(0., -1.)), 2.), -1);
-        assert_eq!([3. / 8.; 8].map(|y| wheel.step(lines(y), 1.)), [0, 0, 0, 0, 0, 0, 0, 1], "a high-resolution wheel's notch");
-        assert_eq!([0.9, 0.9, 0.9, -0.9, -0.9, -0.9, -0.9].map(|y| wheel.step(lines(y), 1.)), [0, 0, 0, 0, 0, 0, -1], "turning back starts over");
+        assert_eq!([0.1, 12., -5.].map(|y| wheel.step(lines(y), 1., None)), [1, 1, -1], "macOS's lines grow with the wheel's speed");
+        assert_eq!(wheel.step(ScrollDelta::Pages(point(0., -1.)), 2., Some(3.)), -1);
         let mut trackpad = WheelZoom::default();
-        assert_eq!([120., 80., 120.].map(|y| trackpad.step(pixels(y), 1.)), [0, 1, 0]);
+        assert_eq!([120., 80., 120.].map(|y| trackpad.step(pixels(y), 1., Some(3.))), [0, 1, 0]);
     }
 
     /// mouseHandler.ts: "we don't want to consider mouse wheel events where ctrl/cmd is pressed during the inertia phase".
@@ -404,9 +419,9 @@ mod tests {
         let mut wheel = WheelZoom::default();
         assert_eq!([0, 40, 80].map(|ms| wheel.takes(glide, ms > 0, at(ms))), [false; 3], "Ctrl went down while the scroll glides");
         assert_eq!([200, 240, 280].map(|ms| wheel.takes(glide, ms == 200, at(ms))), [true; 3], "a zoom glides on without Ctrl");
-        assert_eq!(wheel.step(glide, 1.), 0);
+        assert_eq!(wheel.step(glide, 1., Some(3.)), 0);
         assert!(wheel.takes(glide, true, at(400)));
-        assert_eq!(wheel.step(glide, 1.), 0, "a new gesture starts over");
+        assert_eq!(wheel.step(glide, 1., Some(3.)), 0, "a new gesture starts over");
         let (notch, sideways) = (ScrollDelta::Lines(point(0., 3.)), ScrollDelta::Lines(point(3., 0.)));
         assert_eq!([wheel.takes(notch, true, at(410)), wheel.takes(notch, false, at(420)), wheel.takes(sideways, true, at(430))], [true, false, false]);
     }

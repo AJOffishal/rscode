@@ -15,12 +15,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub use std::rc::Rc as Retained;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, CreateCoreWebView2EnvironmentWithOptions,
-    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_22, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2ExecuteScriptCompletedHandler, ICoreWebView2Settings3, ICoreWebView2WebResourceRequestedEventArgs,
+    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_22, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2ExecuteScriptCompletedHandler, ICoreWebView2Settings3, ICoreWebView2WebResourceRequestedEventArgs,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
+    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn};
@@ -101,6 +101,14 @@ impl Host {
         if self.controller.borrow().as_ref().is_some_and(|controller| unsafe { controller.SetZoomFactor(zoom) }.is_err()) {
             self.zoom.set(before);
         }
+    }
+
+    /// What wheel_zoom.js reports, as the workbench's message.
+    fn wheel_message(&self, turn: &str) -> Option<String> {
+        let mut scale = 1.;
+        // SAFETY: a controller of this host, on its thread.
+        unsafe { self.controller.borrow().as_ref()?.cast::<ICoreWebView2Controller3>().ok()?.RasterizationScale(&mut scale).ok()? };
+        wheel_message(turn, scale, self.window.get().map(|window| window.as_u64()))
     }
 
     /// The child style is independent of whether an ancestor clip is currently shown.
@@ -276,6 +284,8 @@ fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: I
         settings.SetIsStatusBarEnabled(false)?;
         // Chromium's own keys (Ctrl+F, Ctrl+P, F5) stay off, as in Electron's webview; editing keys still work.
         settings.cast::<ICoreWebView2Settings3>()?.SetAreBrowserAcceleratorKeysEnabled(false)?;
+        // Ctrl+wheel zooms the window, and the page with it: wheel_zoom.js reports it.
+        settings.SetIsZoomControlEnabled(false)?;
 
         // A filter's `*` matches any text, `/` included: the handler checks the scheme and host itself.
         for filter in [format!("{HOST_SCHEME}://*/*"), format!("https://*.{RESOURCE_AUTHORITY}/*")] {
@@ -288,10 +298,6 @@ fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: I
         let mut token = 0;
         let requested_environment = environment.clone();
         let requested_resources = resources.clone();
-        // Without it the page only zooms by itself, no reason to show none.
-        if let Err(error) = keep_window_zoom(host, &controller, resources.clone()) {
-            eprintln!("[webview] WebView2: {error}");
-        }
         webview.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| match args {
                 Some(args) => answer(&requested_environment, &requested_resources, args).inspect_err(|error| eprintln!("[webview] WebView2: {error}")),
@@ -299,6 +305,8 @@ fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: I
             })),
             &mut token,
         )?;
+        // The webview holds the handler and the host the webview.
+        let message_host = Rc::downgrade(host);
         webview.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -309,10 +317,15 @@ fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: I
                     return Ok(());
                 }
                 let mut text = PWSTR::null();
-                if args.TryGetWebMessageAsString(&mut text).is_err() {
+                if args.TryGetWebMessageAsString(&mut text).is_ok() {
+                    resources.receive(&take_pwstr(text));
                     return Ok(());
                 }
-                resources.receive(&take_pwstr(text));
+                // The bridge posts texts only: anything else is wheel_zoom.js's.
+                args.WebMessageAsJson(&mut text)?;
+                if let Some(message) = message_host.upgrade().and_then(|host| host.wheel_message(&take_pwstr(text))) {
+                    resources.receive(&message);
+                }
                 Ok(())
             })),
             &mut token,
@@ -377,35 +390,26 @@ fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: I
     Ok(())
 }
 
-/// WebView2 zooms a page on its own for a Ctrl+wheel the page does not take. The page keeps its window's zoom, and the
-/// workbench zooms the window instead (`did-wheel-zoom`: whether `in`, and the page's `window`).
-fn keep_window_zoom(host: &Rc<Host>, controller: &ICoreWebView2Controller, resources: Rc<Resources>) -> windows::core::Result<()> {
-    // The controller holds the handler and the host the controller.
-    let host = Rc::downgrade(host);
-    let changed = ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
-        let (Some(controller), Some(host)) = (controller, host.upgrade()) else { return Ok(()) };
-        let (window_zoom, mut page_zoom) = (host.zoom.get(), 0.);
-        // SAFETY: the event's controller, on its thread.
-        unsafe { controller.ZoomFactor(&mut page_zoom)? };
-        // The zoom comes back from Chromium's level with a rounding error; its own steps are 0.4% or more away.
-        if (page_zoom / window_zoom - 1.).abs() < 0.001 {
-            return Ok(());
-        }
-        // SAFETY: as above.
-        unsafe { controller.SetZoomFactor(window_zoom)? };
-        let window = host.window.get().map(|window| window.as_u64());
-        resources.receive(&serde_json::json!({ "channel": "did-wheel-zoom", "data": { "in": page_zoom > window_zoom, "window": window } }).to_string());
-        Ok(())
-    }));
-    let mut token = 0;
-    // SAFETY: a live controller on its thread, which keeps the handler until it closes.
-    unsafe { controller.add_ZoomFactorChanged(&changed, &mut token) }
+/// What Chromium scrolls a page at 100% for one line of the wheel, in CSS pixels.
+const PIXELS_PER_LINE: f64 = 100. / 3.;
+
+/// `did-wheel-zoom`, for which the workbench zooms the page's `window` (window_zoom.rs `page_wheel_zoomed`): how far the
+/// wheel turned, in lines or, where the system scrolls by them, pages. `turn` is from wheel_zoom.js, `scale` the display's
+/// and the text size's. A DOM delta points down, GPUI's up.
+fn wheel_message(turn: &str, scale: f64, window: Option<u64>) -> Option<String> {
+    let (delta_mode, distance) = serde_json::from_str::<(u8, f64)>(turn).ok()?;
+    let distance = -distance / scale;
+    let (unit, turned) = if delta_mode == 2 { ("pages", distance) } else { ("lines", distance / PIXELS_PER_LINE) };
+    Some(serde_json::json!({ "channel": "did-wheel-zoom", "data": { "window": window, unit: turned } }).to_string())
 }
 
 /// BRIDGE_SCRIPT and FIND_SCRIPT post through WebKit's message handler; WebView2 runs document-created scripts in
-/// every frame, and only the top one, the host page, gets `chrome.webview`.
+/// every frame, and only the top one, the host page, gets `chrome.webview`. wheel_zoom.js runs in each, with a key by
+/// which the host page knows its messages from those of a site in a frame.
 fn bridge_script() -> String {
-    format!("if (window === window.top) {{ window.webkit = {{ messageHandlers: {{ {MESSAGE_HANDLER}: {{ postMessage: message => window.chrome.webview.postMessage(message) }} }} }}; {BRIDGE_SCRIPT} }}")
+    let key = getrandom::u64().expect("the OS random source is readable");
+    let wheel_zoom = include_str!("wheel_zoom.js").trim_end();
+    format!("if (window === window.top) {{ window.webkit = {{ messageHandlers: {{ {MESSAGE_HANDLER}: {{ postMessage: message => window.chrome.webview.postMessage(message) }} }} }}; {BRIDGE_SCRIPT} }} {wheel_zoom}('{key:x}');")
 }
 
 /// `Resources::serve` for the filtered hosts; a deferral holds the request until its answer.
@@ -563,4 +567,22 @@ fn gpui_hwnd(window: &Window) -> HWND {
     let handle = HasWindowHandle::window_handle(window).expect("an open window has a handle");
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { unreachable!("GPUI on Windows has Win32 handles") };
     HWND(handle.hwnd.get() as *mut std::ffi::c_void)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::wheel_message;
+
+    #[test]
+    fn a_pages_wheel_has_the_units_of_gpuis() {
+        let message = |turn: &str, scale: f64| wheel_message(turn, scale, Some(7)).map(|message| serde_json::from_str::<Value>(&message).unwrap());
+        // A notch up of three lines is 100 CSS pixels, here on a display at 150%.
+        let lines = message("[0,-150]", 1.5).unwrap();
+        assert_eq!((&lines["channel"], &lines["data"]["window"], &lines["data"]["pages"]), (&json!("did-wheel-zoom"), &json!(7), &Value::Null));
+        assert!((lines["data"]["lines"].as_f64().unwrap() - 3.).abs() < 1e-9, "{lines}");
+        assert_eq!(message("[2,1.5]", 1.5).unwrap()["data"], json!({ "window": 7, "pages": -1. }));
+        assert_eq!(["[0,null]", "{}", "1"].map(|turn| message(turn, 1.)), [None, None, None], "a page can post what it likes");
+    }
 }

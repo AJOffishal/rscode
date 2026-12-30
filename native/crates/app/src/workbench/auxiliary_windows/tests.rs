@@ -312,7 +312,7 @@ fn an_editor_window_has_its_own_zoom_level(cx: &mut TestAppContext) {
     assert_eq!(zoom_levels(&restored, cx), [0., 4.]);
 }
 
-/// window_zoom.rs: Ctrl+wheel zooms the window under the pointer, and over a page that leaves it the page's window
+/// window_zoom.rs: Ctrl+wheel zooms the window under the pointer, and over a page that leaves it alone the page's window
 /// (webview/windows.rs posts `did-wheel-zoom`), whichever is active.
 #[gpui::test]
 fn ctrl_and_the_wheel_zoom_the_window_under_the_pointer(cx: &mut TestAppContext) {
@@ -326,8 +326,9 @@ fn ctrl_and_the_wheel_zoom_the_window_under_the_pointer(cx: &mut TestAppContext)
         window_cx.run_until_parked();
         assert_eq!(zoom_levels(&workbench, cx), levels);
     }
-    for (window, zoom_in, levels) in [(1, true, [-1., 2.]), (0, true, [0., 2.]), (1, false, [0., 1.])] {
-        let data = serde_json::json!({ "in": zoom_in, "window": handles[window].window_id().as_u64() });
+    // Two notches in one event, and two halves of one.
+    for (window, unit, turned, levels) in [(1, "lines", 3., [-1., 2.]), (0, "pages", 2., [1., 2.]), (1, "pages", -0.5, [1., 2.]), (1, "pages", -0.5, [1., 1.])] {
+        let data = serde_json::json!({ unit: turned, "window": handles[window].window_id().as_u64() });
         let event = crate::webview::WebviewEvent { id: "h1".into(), channel: "did-wheel-zoom".into(), data, read: None };
         workbench.update_in(cx, |workbench, window, cx| workbench.handle_webview_event(event, window, cx));
         cx.run_until_parked();
