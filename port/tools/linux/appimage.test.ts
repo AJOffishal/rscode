@@ -20,7 +20,7 @@ for (const [version, channel] of [['1.151.0.2', 'latest'], ['1.151.0.3-insider',
 			const image = join(dir, name);
 			await Bun.$`${join(import.meta.dir, 'appimage')} ${folder} rscode ${image} ${version}`.quiet();
 			const info = await Bun.$`${image} --appimage-updateinformation`.text();
-			expect(info.trim()).toBe(`gh-releases-zsync|rokartur|rscode|${channel}|RSCode-*-linux-${process.arch}.AppImage.zsync`);
+			expect(info.trim()).toBe(`gh-releases-zsync|AJOffishal|rscode|${channel}|RSCode-*-linux-${process.arch}.AppImage.zsync`);
 			await Bun.$`${image} --appimage-extract`.cwd(dir).quiet();
 			expect(readFileSync(join(dir, 'squashfs-root', '.DirIcon'))).toEqual(readFileSync(join(folder, 'rscode.png')));
 			const entry = readFileSync(join(dir, 'squashfs-root', desktop), 'utf8').split('[Desktop Action')[0];
@@ -28,8 +28,8 @@ for (const [version, channel] of [['1.151.0.2', 'latest'], ['1.151.0.3-insider',
 				'X-AppImage-Name=RSCode',
 				`X-AppImage-Version=${version}`,
 				`X-AppImage-Arch=${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`,
-				'X-AppImage-Homepage=https://github.com/rokartur/rscode',
-				'X-AppImage-UpdateURL=https://github.com/rokartur/rscode',
+				'X-AppImage-Homepage=https://github.com/AJOffishal/rscode',
+				'X-AppImage-UpdateURL=https://github.com/AJOffishal/rscode',
 			]));
 			expect(readFileSync(join(folder, desktop), 'utf8')).toBe(original);
 			const headers = readFileSync(`${image}.zsync`, 'latin1').split('\n\n')[0].split('\n');

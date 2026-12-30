@@ -61,7 +61,8 @@ async function prepare() {
 	cpSync(arch === hostArch ? 'native/target/release/rscode' : `native/target/${rustTarget}/release/rscode`, join(contents, 'MacOS/rscode'));
 	// bun lives in Resources, not MacOS: LaunchServices registers every Mach-O in Contents/MacOS as the
 	// bundle's executable and gives the extension host a second app registration and a bouncing Dock icon.
-	cpSync(arch === hostArch ? realpathSync(Bun.which('bun')!) : await downloadBun(), join(contents, 'Resources/bun'));
+	// An x64 host's own bun may need AVX2: x64 always takes the pinned baseline build.
+	cpSync(arch === hostArch && arch === 'arm64' ? realpathSync(Bun.which('bun')!) : await downloadBun(), join(contents, 'Resources/bun'));
 	// gulpfile.vscode.ts: the shell command's script, with the app binary for Electron's (cli.rs takes the CLI part).
 	const shellCommand = readFileSync(join(vscodeSrc, 'resources/darwin/bin/code.sh'), 'utf8').replaceAll('@@APPNAME@@', product.applicationName).replaceAll('@@NAME@@', 'rscode');
 	mkdirSync(join(app, 'bin'));

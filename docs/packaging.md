@@ -156,6 +156,15 @@ bun port/tools/release/release-notes.ts draft.md v1.151.0.3 v1.151.0.1 > notes.m
 
 Review the generated Markdown and [versioned SVG](../port/results/releases/v1.151.0.1.svg). Merge `port/results/releases/<tag>.svg` into `main` before publishing so the absolute image URL works on GitHub and in the editor. Keep earlier charts intact. Paste `notes.md` into the release draft or supply it with `--notes-file` when creating the release. GitHub does not apply the template automatically.
 
+### A release of this fork
+
+`.github/workflows/release.yml` makes the releases of this fork (AJOffishal/rscode). Bump `release` in `port/product.json`, write the news in `.github/FORK_RELEASE.md`, push both to `main` and start the workflow there by hand. It runs `windows.yml` and `linux.yml`, builds both macOS apps on an Intel machine and publishes each system's files as soon as its builds end (`port/tools/release/publish.ts`). When one of them fails, "Re-run failed jobs" adds its files to the same release.
+
+- The fork has no signing credentials. The Windows and Linux packages are unsigned and the macOS apps are signed ad hoc, so macOS and Windows warn at the first start. An app signed ad hoc cannot replace itself, so there is no macOS feed and its users download each version by hand.
+- Do not push a version tag. The workflow makes the tag; a pushed one also starts the signed builds of `macos.yml` and `windows.yml`, which fail without credentials.
+- `updateUrl`, `downloadUrl` and `releaseNotesUrl` in `port/product.json` and the addresses in the packages of `port/tools/linux` and `port/tools/windows/code.iss` name this fork: its builds update from its own releases, not from the official ones. Leave these changes out of a pull request to rokartur/rscode.
+- An Intel machine cannot start the arm64 app, so the workflow only starts the x64 one. Try the arm64 app on a Mac with an Apple chip.
+
 ## Check a change
 
 - `port/tools/linux/test-appimage <image>` checks the first window without arguments after resizing it on an 800×600 X11 desktop, then runs the editor and webview messaging tests in an offline Ubuntu 22.04 container without WebKitGTK. Run it on the target architecture.

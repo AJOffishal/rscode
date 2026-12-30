@@ -7,10 +7,10 @@
 	"linuxDesktopName": "com.rokartur.rscode",
 	"linuxIconName": "rscode",
 	"urlProtocol": "rscode",
-	"updateUrl": "https://github.com/rokartur/rscode/releases",
-	"downloadUrl": "https://github.com/rokartur/rscode/releases/latest",
-	"releaseNotesUrl": "https://github.com/rokartur/rscode/releases",
-	"release": 6,
+	"updateUrl": "https://github.com/AJOffishal/rscode/releases",
+	"downloadUrl": "https://github.com/AJOffishal/rscode/releases/latest",
+	"releaseNotesUrl": "https://github.com/AJOffishal/rscode/releases",
+	"release": 7,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"

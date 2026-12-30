@@ -1,8 +1,9 @@
 name: Linux
 
 # Builds the Linux x64 and arm64 packages (port/tools/linux/package-linux) as README.md "Build" does on macOS, and uploads them.
-# Run by hand only; publishing a release stays a manual step (port/notes.md "Update feed").
+# Run by hand, or by release.yml for a release of this fork.
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       prerelease:

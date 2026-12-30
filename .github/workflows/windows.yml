@@ -2,8 +2,9 @@ name: Windows
 
 # Builds the app on Windows x64, runs the app and exthost tests there, the ones that need Windows included
 # (port/tools/build/windows-build only cross-compiles them), smoke-runs the build and its package, then packages the zip
-# and both setup scopes, checks install/uninstall and updates the user setup from a local feed. Release tags also run the signed build; publishing a release stays a manual step (port/notes.md "Update feed").
+# and both setup scopes, checks install/uninstall and updates the user setup from a local feed. Release tags also run the signed build; release.yml publishes the unsigned one.
 on:
+  workflow_call:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+.[0-9]+-insider']
   workflow_dispatch:
