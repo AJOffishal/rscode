@@ -536,6 +536,21 @@ impl Workbench {
         active.collect()
     }
 
+    /// Whether a shown panel's webview is at `position`.
+    pub(super) fn webview_shows_at(&self, position: gpui::Point<Pixels>) -> bool {
+        let at = |panel: &&WebviewPanel| panel.webview.is_some() && !panel.covered && panel.bounds.get().contains(&position);
+        let mut panels = self.webview_panels.panels.iter().filter(at).peekable();
+        if panels.peek().is_none() {
+            return false;
+        }
+        // A hidden panel keeps the bounds it had.
+        let (views, editors) = (self.visible_webview_views(), self.visible_editor_documents());
+        panels.any(|panel| match panel.scheme == WEBVIEW_VIEW_SCHEME {
+            true => views.contains(&panel.path),
+            false => editors.iter().any(|visible| panel.covers(visible)),
+        })
+    }
+
     /// webviewEditor.ts `setEditorVisible(false)` and `clearInput`: a panel's webview without `retainContextWhenHidden` is released
     /// as its editor hides, not at the next frame, so a reveal right after loads it again.
     fn release_hidden_webview_panels(&mut self) {
@@ -589,6 +604,9 @@ impl Workbench {
         if let Some(read) = event.read {
             let bytes = self.host.read_file(read.resource);
             return cx.spawn(async move |_, _| (read.respond)(bytes.await.ok().and_then(Result::ok))).detach();
+        }
+        if event.channel == "did-wheel-zoom" {
+            return self.page_wheel_zoomed(&event.data, window, cx);
         }
         // A panel's view may be an element (macOS), which GPUI already gave its keys; the other webviews never are.
         if event.channel == "did-keydown" && self.webview_panel_mut(&event.id).is_none() {

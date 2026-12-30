@@ -1,13 +1,18 @@
 //! windowActions.ts `BaseZoomAction` and platform/window/electron-browser/window.ts `applyZoom`: View: Zoom In,
 //! Zoom Out and Reset Zoom scale the whole window, as Chromium's page zoom does. Each window, an editor window too,
 //! has its level; with `window.zoomPerWindow` off, the commands write `window.zoomLevel` and zoom the workbench's
-//! windows together. Another workbench follows through its own settings.
+//! windows together. Another workbench follows through its own settings. Ctrl+wheel (Cmd on macOS) runs Zoom In and
+//! Zoom Out too, which upstream does not have (port/notes.md "Window zoom with the wheel").
+
+use std::time::{Duration, Instant};
 
 use config::configuration::Overrides;
-use gpui::{Context, Pixels, Window, px};
-use serde_json::json;
+use gpui::{Context, DispatchPhase, IntoElement, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, Styled as _, Window, canvas, px};
+use serde_json::{Value, json};
 
 use super::Workbench;
+use super::editor_options::MOUSE_WHEEL_ZOOM;
+use super::layout::Part;
 use crate::commands::Outcome;
 use crate::windows_state::{MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL, zoom_level_to_factor};
 
@@ -35,7 +40,142 @@ pub(super) fn apply_zoom(level: f64, window: &mut Window) {
     }
 }
 
+/// The distance a trackpad scrolls for one zoom level, that of `EditorZoom::wheel`.
+const TRACKPAD_PIXELS_PER_LEVEL: f32 = 200.;
+/// What a mouse notch scrolls, unless the system is set otherwise.
+const LINES_PER_NOTCH: f32 = 3.;
+
+/// The wheel's way to its next zoom level: a mouse notch is a level, the small deltas of a trackpad or a
+/// high-resolution wheel add up to one.
+#[derive(Default)]
+pub(super) struct WheelZoom {
+    /// When a trackpad scrolled last, and whether that gesture zooms.
+    gesture: Option<(Instant, bool)>,
+    pending: f32,
+}
+
+impl WheelZoom {
+    /// Whether a wheel event zooms, with the zoom modifier held or not. mouseHandler.ts `_setupMouseWheelZoomListener`:
+    /// a trackpad's events up to 50ms apart are one gesture, which zooms when it began with the modifier, so Ctrl
+    /// pressed while a scroll still glides does not zoom.
+    fn takes(&mut self, delta: ScrollDelta, zoom_modifier: bool, now: Instant) -> bool {
+        if !delta.precise() {
+            return zoom_modifier && delta.pixel_delta(px(1.)).y != px(0.);
+        }
+        let zooms = match self.gesture {
+            Some((last, zooms)) if now.duration_since(last) <= Duration::from_millis(50) => zooms,
+            _ => {
+                self.pending = 0.;
+                zoom_modifier
+            }
+        };
+        self.gesture = Some((now, zooms));
+        zooms
+    }
+
+    /// The levels to zoom for `delta`, positive (up) to zoom in: -1, 0 or 1. GPUI divides scroll distances by
+    /// `zoom_factor`, and a notch is a level at every zoom: a whole line at once is one, however many lines the system
+    /// gives it, and a high-resolution wheel's parts of a line add up to one.
+    fn step(&mut self, delta: ScrollDelta, zoom_factor: f32) -> i32 {
+        let travel = match delta {
+            // One line can come back from the zoom factor as a little less.
+            ScrollDelta::Lines(lines) if (lines.y * zoom_factor).abs() > 0.999 => lines.y.signum(),
+            ScrollDelta::Lines(lines) => lines.y * zoom_factor / LINES_PER_NOTCH,
+            ScrollDelta::Pages(pages) => pages.y,
+            ScrollDelta::Pixels(pixels) => f32::from(pixels.y) * zoom_factor / TRACKPAD_PIXELS_PER_LEVEL,
+        };
+        if self.pending * travel < 0. {
+            self.pending = 0.;
+        }
+        self.pending += travel;
+        if self.pending.abs() < 0.999 {
+            return 0;
+        }
+        self.pending = 0.;
+        if travel > 0. { 1 } else { -1 }
+    }
+}
+
 impl Workbench {
+    /// Zooms the window with Ctrl+wheel (Cmd on macOS). The first child of a window's root: capture listeners run in
+    /// paint order, so it takes the wheel before the lists and editors, which scroll in that phase too.
+    pub(super) fn window_wheel_zoom(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let workbench = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    let zoom_modifier = event.modifiers == Modifiers::secondary_key(cx);
+                    // A trackpad's plain scrolls count too: one may still glide when Ctrl goes down.
+                    if phase != DispatchPhase::Capture || !(zoom_modifier || event.delta.precise()) {
+                        return;
+                    }
+                    let _ = workbench.update(cx, |workbench, cx| {
+                        if workbench.wheel_zoom.takes(event.delta, zoom_modifier, Instant::now()) && !workbench.wheel_belongs_to_content(event.position, window) {
+                            cx.stop_propagation();
+                            let step = workbench.wheel_zoom.step(event.delta, window.zoom_factor());
+                            workbench.zoom_window_by_wheel(step, window, cx);
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// Whether what is at `position` zooms by itself: a terminal with `terminal.integrated.mouseWheelZoom`, the
+    /// editors with `editor.mouseWheelZoom`, and a page GPUI draws, whose own Ctrl+wheel PDF.js zooms by (rscode#1218).
+    fn wheel_belongs_to_content(&self, position: Point<Pixels>, window: &Window) -> bool {
+        // The panes under the pointer in the frame drawn last: a hover ends with a key press until the pointer moves.
+        let id = window.window_handle().window_id();
+        if self.terminal_view.pane_hitboxes.values().any(|(drawn_in, pane)| *drawn_in == id && pane.should_handle_scroll(window)) {
+            return self.setting("terminal.integrated.mouseWheelZoom") == true;
+        }
+        if crate::webview::DRAWN_BY_GPUI && self.webview_shows_at(position) {
+            return true;
+        }
+        self.active_editor_option(&MOUSE_WHEEL_ZOOM) && self.editor_part_at(position, window)
+    }
+
+    /// Whether `position` is over the editor part, which is all of an editor window.
+    fn editor_part_at(&self, position: Point<Pixels>, window: &Window) -> bool {
+        if self.auxiliary_part_of_window(window).is_some() || self.modal_group_open() {
+            return true;
+        }
+        let Some(grid) = &self.part_grid.grid else { return false };
+        let Some([left, top, width, height]) = grid.part_bounds(Part::Editor) else { return false };
+        // The grid lies between the title bar and the status bar.
+        let status_bar = if self.is_status_bar_visible() { self.status_bar_height() } else { 0. };
+        let above = f32::from(window.viewport_size().height) - status_bar - grid.dimensions()[1];
+        let (x, y) = (f32::from(position.x) - left, f32::from(position.y) - above - top);
+        (0. ..width).contains(&x) && (0. ..height).contains(&y)
+    }
+
+    /// Runs Zoom In for a positive `step` and Zoom Out for a negative one.
+    fn zoom_window_by_wheel(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let command = match step {
+            0 => return,
+            1.. => "workbench.action.zoomIn",
+            _ => "workbench.action.zoomOut",
+        };
+        let outcome = self.execute_command(command, Vec::new(), window, cx);
+        super::keyboard::report_failure(outcome, cx);
+    }
+
+    /// Ctrl+wheel over a page that left it to the browser (webview/windows.rs `keep_window_zoom`) zooms the page's
+    /// window: `data` has its id and whether to zoom in. `window` is the main one, which gets every page's messages.
+    pub(super) fn page_wheel_zoomed(&mut self, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let step = if data["in"] == true { 1 } else { -1 };
+        let own = window.window_handle();
+        let other = self.auxiliary_windows.handles().into_iter().find(|handle| *handle != own && data["window"] == handle.window_id().as_u64());
+        let Some(other) = other else { return self.zoom_window_by_wheel(step, window, cx) };
+        let workbench = cx.entity();
+        cx.defer(move |cx| {
+            let _ = other.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| workbench.zoom_window_by_wheel(step, window, cx)));
+        });
+    }
+
     pub(crate) fn register_window_zoom_commands(&mut self) {
         self.commands.register("workbench.action.zoomIn", |workbench, _, window, cx| workbench.zoom_step(1., window, cx));
         self.commands.register("workbench.action.zoomOut", |workbench, _, window, cx| workbench.zoom_step(-1., window, cx));
@@ -132,11 +272,14 @@ impl Workbench {
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use config::registry::Registry;
     use config::service::Settings;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
+    use serde_json::json;
 
+    use super::WheelZoom;
     use crate::host_sync::HostSync;
     use crate::languages::Languages;
     use crate::theme::load_theme;
@@ -232,6 +375,97 @@ mod tests {
         assert_eq!(sizes("workbench.action.zoomOut"), [35., 24., 22.]);
         // To the half pixel layout snaps to.
         assert_eq!(sizes("workbench.action.zoomIn"), [50.5, 34.5, 31.5]);
+    }
+
+    #[test]
+    fn a_wheel_notch_is_a_level_at_every_zoom_and_small_deltas_add_up() {
+        let lines = |y: f32| ScrollDelta::Lines(point(0., y));
+        let pixels = |y: f32| ScrollDelta::Pixels(point(px(0.), px(y)));
+        let mut wheel = WheelZoom::default();
+        assert_eq!([wheel.step(lines(3.), 1.), wheel.step(lines(-3.), 1.)], [1, -1]);
+        // GPUI's lines of a notch in a window zoomed to 4.3 and to 0.4, and of a wheel set to one line a notch.
+        for factor in [4.3, 0.4] {
+            assert_eq!(wheel.step(lines(3. / factor), factor), 1);
+            assert_eq!(wheel.step(lines(1. / factor), factor), 1);
+        }
+        assert_eq!(wheel.step(ScrollDelta::Pages(point(0., -1.)), 2.), -1);
+        assert_eq!([3. / 8.; 8].map(|y| wheel.step(lines(y), 1.)), [0, 0, 0, 0, 0, 0, 0, 1], "a high-resolution wheel's notch");
+        assert_eq!([0.9, 0.9, 0.9, -0.9, -0.9, -0.9, -0.9].map(|y| wheel.step(lines(y), 1.)), [0, 0, 0, 0, 0, 0, -1], "turning back starts over");
+        let mut trackpad = WheelZoom::default();
+        assert_eq!([120., 80., 120.].map(|y| trackpad.step(pixels(y), 1.)), [0, 1, 0]);
+    }
+
+    /// mouseHandler.ts: "we don't want to consider mouse wheel events where ctrl/cmd is pressed during the inertia phase".
+    #[test]
+    fn a_trackpad_gesture_zooms_when_it_began_with_ctrl() {
+        let glide = ScrollDelta::Pixels(point(px(0.), px(150.)));
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut wheel = WheelZoom::default();
+        assert_eq!([0, 40, 80].map(|ms| wheel.takes(glide, ms > 0, at(ms))), [false; 3], "Ctrl went down while the scroll glides");
+        assert_eq!([200, 240, 280].map(|ms| wheel.takes(glide, ms == 200, at(ms))), [true; 3], "a zoom glides on without Ctrl");
+        assert_eq!(wheel.step(glide, 1.), 0);
+        assert!(wheel.takes(glide, true, at(400)));
+        assert_eq!(wheel.step(glide, 1.), 0, "a new gesture starts over");
+        let (notch, sideways) = (ScrollDelta::Lines(point(0., 3.)), ScrollDelta::Lines(point(3., 0.)));
+        assert_eq!([wheel.takes(notch, true, at(410)), wheel.takes(notch, false, at(420)), wheel.takes(sideways, true, at(430))], [true, false, false]);
+    }
+
+    fn wheel(position: Point<Pixels>, lines: f32, modifiers: Modifiers, cx: &mut VisualTestContext) {
+        cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Lines(point(0., lines)), modifiers, ..Default::default() });
+        cx.run_until_parked();
+    }
+
+    /// Everywhere in the window: over the title bar, the side bar, an empty editor area and the status bar.
+    #[gpui::test]
+    fn ctrl_and_the_wheel_zoom_the_window(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench(cx);
+        let ctrl = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let size = cx.update(|window, _| window.viewport_size());
+        for position in [point(size.width * 0.5, px(10.)), point(px(120.), size.height * 0.5), size.center(), point(size.width * 0.5, size.height - px(5.))] {
+            wheel(position, 3., ctrl, cx);
+            assert_eq!(zoom(cx, &workbench).0, 1., "at {position:?}");
+            wheel(position, -3., ctrl, cx);
+            assert_eq!(zoom(cx, &workbench), (0., 1.), "at {position:?}");
+        }
+        for modifiers in [Modifiers::none(), Modifiers { shift: true, ..ctrl }, Modifiers { alt: true, ..ctrl }] {
+            wheel(size.center(), 3., modifiers, cx);
+            assert_eq!(zoom(cx, &workbench).0, 0., "with {modifiers:?}");
+        }
+    }
+
+    /// `editor.mouseWheelZoom` keeps Ctrl+wheel over an editor for its font; the rest of the window still zooms.
+    #[gpui::test]
+    fn an_editor_with_mouse_wheel_zoom_keeps_the_wheel(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench(cx);
+        let file = std::env::temp_dir().join(format!("rscode-window-zoom-wheel-{}.txt", std::process::id()));
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file.clone(), true, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let ctrl = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let id = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().model_id);
+        let selector: &'static str = format!("text-area-{id}").leak();
+        let font_level = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editor_zoom.level());
+
+        let text = cx.debug_bounds(selector).unwrap().center();
+        wheel(text, 3., ctrl, cx);
+        assert_eq!((zoom(cx, &workbench).0, font_level(cx)), (1., 0.), "off, the default: the window zooms");
+        run(&workbench, "workbench.action.zoomReset", cx);
+
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting("editor.mouseWheelZoom", json!(true));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let text = cx.debug_bounds(selector).unwrap().center();
+        wheel(text, 3., ctrl, cx);
+        assert_eq!((zoom(cx, &workbench).0, font_level(cx)), (0., 1.), "on: the editor's font zooms");
+        let title_bar = cx.debug_bounds("titlebar").unwrap().center();
+        wheel(title_bar, 3., ctrl, cx);
+        assert_eq!((zoom(cx, &workbench).0, font_level(cx)), (1., 1.), "the title bar is not an editor");
+        std::fs::remove_file(file).unwrap();
     }
 
     /// Each window reads its own workspace's settings.

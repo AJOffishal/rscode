@@ -1330,6 +1330,34 @@ fn wheel(workbench: &gpui::Entity<Workbench>, id: u32, lines: f32, cx: &mut gpui
     cx.run_until_parked();
 }
 
+/// window_zoom.rs: Ctrl+wheel over a terminal zooms the window, or the font with `terminal.integrated.mouseWheelZoom`.
+/// The pointer never moved here, as after typing: no pane counts as hovered.
+#[gpui::test]
+fn ctrl_and_the_wheel_over_a_terminal_zoom_the_window_or_its_font(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = terminal_with_output_at_the_right_edge(cx);
+    let modifiers = cx.update(|_, cx| gpui::Modifiers::secondary_key(cx));
+    let zoom = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.current_zoom_level(), workbench.setting("terminal.integrated.fontSize").as_f64().unwrap()));
+    let wheel_up = |cx: &mut gpui::VisualTestContext| {
+        let center = workbench.read_with(cx, |workbench, _| workbench.terminal_view.pane_bounds[&id].center());
+        // A window divides the platform's positions by its zoom.
+        let position = cx.update(|window, _| center * window.zoom_factor());
+        cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Lines(gpui::point(0., 3.)), modifiers, ..Default::default() });
+        cx.run_until_parked();
+    };
+    let (_, font) = zoom(cx);
+    wheel_up(cx);
+    assert_eq!(zoom(cx), (1., font), "off, the default: the window zooms");
+    // The font's size is written to the user settings, which the test's workbench has none of.
+    let user_data = std::env::temp_dir().join(format!("rscode-terminal-wheel-zoom-{}", std::process::id()));
+    std::fs::create_dir_all(&user_data).unwrap();
+    std::fs::write(user_data.join("settings.json"), r#"{ "terminal.integrated.mouseWheelZoom": true }"#).unwrap();
+    let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user_data.clone(), None);
+    workbench.update(cx, |workbench, _| workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings)));
+    wheel_up(cx);
+    assert_eq!(zoom(cx), (1., font + 1.), "on: the terminal's font zooms");
+    std::fs::remove_dir_all(user_data).unwrap();
+}
+
 fn advance_scroll(ms: u64, cx: &mut gpui::VisualTestContext) {
     cx.executor().advance_clock(std::time::Duration::from_millis(ms));
     cx.run_until_parked();

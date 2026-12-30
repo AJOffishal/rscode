@@ -312,6 +312,29 @@ fn an_editor_window_has_its_own_zoom_level(cx: &mut TestAppContext) {
     assert_eq!(zoom_levels(&restored, cx), [0., 4.]);
 }
 
+/// window_zoom.rs: Ctrl+wheel zooms the window under the pointer, and over a page that leaves it the page's window
+/// (webview/windows.rs posts `did-wheel-zoom`), whichever is active.
+#[gpui::test]
+fn ctrl_and_the_wheel_zoom_the_window_under_the_pointer(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = workbench_with("zoom-wheel", &["a.txt", "b.txt"], cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handles = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.handles());
+    let modifiers = cx.update(|_, cx| gpui::Modifiers::secondary_key(cx));
+    for (window, lines, levels) in [(1, 3., [0., 1.]), (0, -3., [-1., 1.])] {
+        let mut window_cx = VisualTestContext::from_window(handles[window], cx);
+        window_cx.simulate_event(gpui::ScrollEvent { position: point(px(200.), px(200.)), delta: gpui::ScrollDelta::Lines(point(0., lines)), modifiers, ..Default::default() });
+        window_cx.run_until_parked();
+        assert_eq!(zoom_levels(&workbench, cx), levels);
+    }
+    for (window, zoom_in, levels) in [(1, true, [-1., 2.]), (0, true, [0., 2.]), (1, false, [0., 1.])] {
+        let data = serde_json::json!({ "in": zoom_in, "window": handles[window].window_id().as_u64() });
+        let event = crate::webview::WebviewEvent { id: "h1".into(), channel: "did-wheel-zoom".into(), data, read: None };
+        workbench.update_in(cx, |workbench, window, cx| workbench.handle_webview_event(event, window, cx));
+        cx.run_until_parked();
+        assert_eq!(zoom_levels(&workbench, cx), levels);
+    }
+}
+
 /// Before window zoom every editor window was stored with the integer 0, which says nothing about its level.
 #[gpui::test]
 fn only_a_level_of_its_own_keeps_a_restored_editor_window_from_the_settings_zoom(cx: &mut TestAppContext) {

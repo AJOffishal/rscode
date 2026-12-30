@@ -17,7 +17,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::oneshot;
 use ghostty_vt::{Config, CursorShape, CursorStyle, Scroll, SelectionType, Side, TermMode};
-use gpui::{Bounds, ClipboardItem, Context, Div, ExternalPaths, FocusHandle, FontWeight, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Size, Window, canvas, div, prelude::*, px};
+use gpui::{Bounds, ClipboardItem, Context, Div, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior, HitboxId, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Size, Window, WindowId, canvas, div, prelude::*, px};
 use config::configuration::Overrides;
 use config::service::Target;
 use config::workspace::WorkspaceFolder;
@@ -125,6 +125,9 @@ pub struct TerminalView {
     pub(super) metrics: Option<CellMetrics>,
     /// Where each instance's pane painted, for its mouse events.
     pub(super) pane_bounds: HashMap<u32, Bounds<Pixels>>,
+    /// Each pane's hitbox as it drew last, to tell a wheel over a terminal (window_zoom.rs). Every window counts its
+    /// hitboxes from 0.
+    pub(super) pane_hitboxes: HashMap<u32, (WindowId, HitboxId)>,
     pub(super) hovered: Option<u32>,
     /// The terminal whose scrollbar the window's edge gutter hovers (edgeScrollbar.ts `setHovered`).
     pub(super) scrollbar_edge_hovered: Option<u32>,
@@ -300,6 +303,7 @@ impl TerminalView {
             next_id: 1,
             metrics: None,
             pane_bounds: HashMap::new(),
+            pane_hitboxes: HashMap::new(),
             hovered: None,
             scrollbar_edge_hovered: None,
             scrollbar_drag: None,
@@ -1382,6 +1386,7 @@ impl Workbench {
         view.cancel_smooth_scroll(id);
         let instance = view.instances.remove(index);
         view.pane_bounds.remove(&id);
+        view.pane_hitboxes.remove(&id);
         view.sync_output_timers.remove(&id);
         let in_editor = view.editor_instances.contains(&id);
         view.editor_instances.retain(|instance| *instance != id);
@@ -2399,7 +2404,18 @@ impl Workbench {
             .h_full()
             .relative()
             .when(border_left, |pane| pane.border_l_1().border_color(border))
-            .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| entity.update(cx, |workbench, cx| workbench.paint_terminal_pane(id, bounds, window, cx))).size_full())
+            .child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+                    move |bounds, hitbox, window, cx| {
+                        entity.update(cx, |workbench, cx| {
+                            workbench.terminal_view.pane_hitboxes.insert(id, (window.window_handle().window_id(), hitbox));
+                            workbench.paint_terminal_pane(id, bounds, window, cx);
+                        });
+                    },
+                )
+                .size_full(),
+            )
             .child(self.terminal_scrollbar(id, cx))
             .children(self.terminal_sticky_scroll_hit_area(id, cx))
             .children(self.terminal_resize_overlay(id))

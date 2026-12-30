@@ -1478,6 +1478,9 @@ impl Workbench {
         if event.channel == "did-keydown" {
             return super::webview_panels::page_keydown(&event.data, false, window, cx);
         }
+        if event.channel == "did-wheel-zoom" {
+            return self.page_wheel_zoomed(&event.data, window, cx);
+        }
         let Some(media) = &mut self.welcome.media else { return };
         match event.channel.as_str() {
             "webview-ready" => media.webview.did_become_ready(),

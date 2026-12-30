@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Once;
 
-use gpui::{Bounds, Pixels, Window};
+use gpui::{Bounds, Pixels, Window, WindowId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub use std::rc::Rc as Retained;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -20,7 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn};
@@ -70,6 +70,8 @@ pub struct Host {
     frame: Cell<Option<RECT>>,
     /// The window's zoom factor the page has, or takes on with its controller.
     zoom: Cell<f64>,
+    /// The window the page last showed in.
+    window: Cell<Option<WindowId>>,
     /// The webview was dropped: a controller arriving later is closed at once.
     closed: Cell<bool>,
 }
@@ -88,13 +90,16 @@ impl Host {
     }
 
     /// Zooms the page with its window (window_zoom.rs), as Chromium zooms an iframe: a CSS pixel stays a GPUI pixel.
-    fn set_zoom(&self, zoom: f64) {
+    fn set_zoom(&self, window: &Window) {
+        self.window.set(Some(window.window_handle().window_id()));
+        let zoom = f64::from(window.zoom_factor());
         if self.zoom.get() == zoom {
             return;
         }
+        let before = self.zoom.replace(zoom);
         // SAFETY: a controller of this host, on its thread.
-        if self.controller.borrow().as_ref().is_none_or(|controller| unsafe { controller.SetZoomFactor(zoom) }.is_ok()) {
-            self.zoom.set(zoom);
+        if self.controller.borrow().as_ref().is_some_and(|controller| unsafe { controller.SetZoomFactor(zoom) }.is_err()) {
+            self.zoom.set(before);
         }
     }
 
@@ -137,7 +142,7 @@ pub(super) struct Native {
 impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
         let parent = gpui_hwnd(window);
-        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), zoom: Cell::new(1.), closed: Cell::default() });
+        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), zoom: Cell::new(1.), window: Cell::default(), closed: Cell::default() });
         create(host.clone(), resources, url);
         Native { host, parent }
     }
@@ -258,7 +263,7 @@ fn data_folder() -> HSTRING {
     }
 }
 
-fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String) -> windows::core::Result<()> {
+fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String) -> windows::core::Result<()> {
     // SAFETY: WebView2 calls on GPUI's main thread, the thread of every object here.
     unsafe {
         if host.closed.get() {
@@ -283,6 +288,10 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
         let mut token = 0;
         let requested_environment = environment.clone();
         let requested_resources = resources.clone();
+        // Without it the page only zooms by itself, no reason to show none.
+        if let Err(error) = keep_window_zoom(host, &controller, resources.clone()) {
+            eprintln!("[webview] WebView2: {error}");
+        }
         webview.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| match args {
                 Some(args) => answer(&requested_environment, &requested_resources, args).inspect_err(|error| eprintln!("[webview] WebView2: {error}")),
@@ -368,6 +377,31 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
     Ok(())
 }
 
+/// WebView2 zooms a page on its own for a Ctrl+wheel the page does not take. The page keeps its window's zoom, and the
+/// workbench zooms the window instead (`did-wheel-zoom`: whether `in`, and the page's `window`).
+fn keep_window_zoom(host: &Rc<Host>, controller: &ICoreWebView2Controller, resources: Rc<Resources>) -> windows::core::Result<()> {
+    // The controller holds the handler and the host the controller.
+    let host = Rc::downgrade(host);
+    let changed = ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+        let (Some(controller), Some(host)) = (controller, host.upgrade()) else { return Ok(()) };
+        let (window_zoom, mut page_zoom) = (host.zoom.get(), 0.);
+        // SAFETY: the event's controller, on its thread.
+        unsafe { controller.ZoomFactor(&mut page_zoom)? };
+        // The zoom comes back from Chromium's level with a rounding error; its own steps are 0.4% or more away.
+        if (page_zoom / window_zoom - 1.).abs() < 0.001 {
+            return Ok(());
+        }
+        // SAFETY: as above.
+        unsafe { controller.SetZoomFactor(window_zoom)? };
+        let window = host.window.get().map(|window| window.as_u64());
+        resources.receive(&serde_json::json!({ "channel": "did-wheel-zoom", "data": { "in": page_zoom > window_zoom, "window": window } }).to_string());
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: a live controller on its thread, which keeps the handler until it closes.
+    unsafe { controller.add_ZoomFactorChanged(&changed, &mut token) }
+}
+
 /// BRIDGE_SCRIPT and FIND_SCRIPT post through WebKit's message handler; WebView2 runs document-created scripts in
 /// every frame, and only the top one, the host page, gets `chrome.webview`.
 fn bridge_script() -> String {
@@ -414,7 +448,7 @@ fn respond(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResour
 /// Shows `view` over `bounds`, in GPUI window coordinates.
 pub fn place(view: &View, window: &Window, bounds: Bounds<Pixels>, _cx: &mut gpui::App) {
     view.move_to(physical(window, bounds));
-    view.set_zoom(f64::from(window.zoom_factor()));
+    view.set_zoom(window);
     view.set_visible(true);
 }
 
@@ -469,7 +503,7 @@ impl ClipView {
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
         }
         webview.move_to(physical(window, webview_frame));
-        webview.set_zoom(f64::from(window.zoom_factor()));
+        webview.set_zoom(window);
         let rects: Vec<RECT> = hit_rects.into_iter().map(|rect| physical(window, rect)).collect();
         let hole = hole.map(|hole| physical(window, hole));
         if self.shape.borrow().as_ref() != Some(&(rects.clone(), hole)) {
