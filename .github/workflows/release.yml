@@ -3,14 +3,22 @@ name: Release
 # Builds every package of the version in port/product.json and puts them on this fork's GitHub release of it
 # (docs/packaging.md "A release of this fork"). Run by hand on main. It needs no signing credentials: the Windows and
 # Linux packages are unsigned and the macOS apps are signed ad hoc. Each system's files are published when its own
-# builds end; "Re-run failed jobs" adds what is missing.
+# builds end. A run for the systems that failed adds their files to the same release.
 on:
   workflow_dispatch:
+    inputs:
+      windows:
+        type: boolean
+        default: true
+      linux:
+        type: boolean
+        default: true
+      macos:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
-
-concurrency: release
 
 defaults:
   run:
@@ -18,18 +26,18 @@ defaults:
 
 jobs:
   windows:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.windows
     permissions:
       contents: write # windows.yml's publish-installer pushes a branch.
     uses: ./.github/workflows/windows.yml
 
   linux:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.linux
     uses: ./.github/workflows/linux.yml
 
   # As macos.yml, without its signing jobs and on the Intel machines this fork gets (ci.yml).
   macos:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.macos
     runs-on: macos-26-intel
     timeout-minutes: 350
     strategy:
@@ -44,6 +52,11 @@ jobs:
         with:
           macos-reference: true
           save-rust-cache: false
+      # For the disk image. Homebrew has no uv for Intel to download and compiles it.
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: '0.14.0'
+          enable-cache: false
       - name: Build release binary
         working-directory: native
         env:
@@ -62,10 +75,10 @@ jobs:
           ARCH: ${{ matrix.arch }}
           DMG: '1'
         run: |
-          command -v uvx > /dev/null || brew install uv
           # Exit 3: the signature is good, but Gatekeeper refuses it because it is no Developer ID.
           port/tools/macos/package-app || [[ $? == 3 ]]
           codesign --verify --deep --strict native/target/RSCode.app
+          hdiutil verify native/target/RSCode-*-darwin-${{ matrix.arch }}.dmg
       # An Intel machine cannot start the arm64 app.
       - name: Start the packaged app
         if: matrix.arch == 'x64'

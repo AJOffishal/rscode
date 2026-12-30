@@ -158,7 +158,7 @@ Review the generated Markdown and [versioned SVG](../port/results/releases/v1.15
 
 ### A release of this fork
 
-`.github/workflows/release.yml` makes the releases of this fork (AJOffishal/rscode). Bump `release` in `port/product.json`, write the news in `.github/FORK_RELEASE.md`, push both to `main` and start the workflow there by hand. It runs `windows.yml` and `linux.yml`, builds both macOS apps on an Intel machine and publishes each system's files as soon as its builds end (`port/tools/release/publish.ts`). When one of them fails, "Re-run failed jobs" adds its files to the same release.
+`.github/workflows/release.yml` makes the releases of this fork (AJOffishal/rscode). Bump `release` in `port/product.json`, write the news in `.github/FORK_RELEASE.md`, push both to `main` and start the workflow there by hand. It runs `windows.yml` and `linux.yml`, builds both macOS apps on an Intel machine and publishes each system's files as soon as its builds end (`port/tools/release/publish.ts`). When one of them fails, start the workflow again for that system alone: its files go on the same release.
 
 - The fork has no signing credentials. The Windows and Linux packages are unsigned and the macOS apps are signed ad hoc, so macOS and Windows warn at the first start. An app signed ad hoc cannot replace itself, so there is no macOS feed and its users download each version by hand.
 - Do not push a version tag. The workflow makes the tag; a pushed one also starts the signed builds of `macos.yml` and `windows.yml`, which fail without credentials.
